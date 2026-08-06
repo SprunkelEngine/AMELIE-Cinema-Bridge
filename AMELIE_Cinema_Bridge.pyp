@@ -10,9 +10,11 @@ import webbrowser
 import struct
 from pathlib import Path
 
+from amelie_studio import ModuleContext, ModuleState, build_default_registry
+
 PLUGIN_ID = 1069987  # Vor oeffentlicher Distribution durch offizielle Plugin-Cafe-ID ersetzen.
-PLUGIN_NAME = "AMELIE AR Visual Bridge"
-PLUGIN_VERSION = "6.1.4"
+PLUGIN_NAME = "AMELIE Cinema Studio"
+PLUGIN_VERSION = "7.0.0"
 DEFAULT_SERVER = "https://sprunkel-engine.de/AMELIE-AR-Studio/index.php"
 
 # Preferences
@@ -40,6 +42,10 @@ ID_PROGRESS = 2009
 ID_OBJECT = 2010
 ID_PLACEMENT = 2011
 ID_LOGO = 2012
+
+# Studio hub IDs (module buttons occupy ID_MODULE_BASE + catalogue index)
+ID_MODULE_BASE = 7000
+ID_STUDIO_STATUS = 7100
 
 # Settings IDs
 ID_CUSTOM_SERVER = 3001
@@ -1121,7 +1127,7 @@ class BridgeDialog(gui.GeDialog):
         self.AttachUserArea(self.logo_area, ID_LOGO)
 
         self.AddStaticText(5901, c4d.BFH_CENTER, name="AMELIE AR VISUAL")
-        self.AddStaticText(5902, c4d.BFH_CENTER, name="CINEMA BRIDGE 6.1.2")
+        self.AddStaticText(5902, c4d.BFH_CENTER, name="AR VISUAL MODULE  •  STUDIO 7.0")
         self.AddStaticText(5903, c4d.BFH_CENTER, name="BAKE  •  EXPORT  •  EXPERIENCE")
         self.AddSeparatorH(0, c4d.BFH_SCALEFIT)
 
@@ -1430,17 +1436,80 @@ class BridgeDialog(gui.GeDialog):
         return True
 
 
+class StudioDialog(gui.GeDialog):
+    """Registry-driven home screen for every AMELIE studio module."""
+
+    def __init__(self, registry):
+        super().__init__()
+        self.registry = registry
+        self.module_ids = {}
+
+    def CreateLayout(self):
+        self.SetTitle("AMELIE CINEMA STUDIO")
+        self.GroupBegin(7200, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, 1, 0)
+        self.GroupBorderSpace(28, 24, 28, 28)
+        self.AddStaticText(7201, c4d.BFH_CENTER, name="AMELIE CINEMA STUDIO")
+        self.AddStaticText(7202, c4d.BFH_CENTER, name="MODULARE PRODUCTION PIPELINE  •  7.0")
+        self.AddSeparatorH(0, c4d.BFH_SCALEFIT)
+
+        for index, module in enumerate(self.registry.modules()):
+            button_id = ID_MODULE_BASE + index
+            self.module_ids[button_id] = module.module_id
+            self.GroupBegin(7300 + index, c4d.BFH_SCALEFIT, 1, 0, module.name.upper(), 0)
+            self.GroupBorderSpace(16, 12, 16, 14)
+            self.AddStaticText(7400 + index, c4d.BFH_SCALEFIT, name=module.description)
+            if module.state == ModuleState.READY and self.registry.is_available(module.module_id):
+                label = "%s OEFFNEN" % module.name.upper()
+            else:
+                label = "%s  •  IN VORBEREITUNG" % module.name.upper()
+            self.AddButton(button_id, c4d.BFH_SCALEFIT, inith=38, name=label)
+            self.Enable(button_id, self.registry.is_available(module.module_id))
+            self.GroupEnd()
+
+        self.AddSeparatorH(0, c4d.BFH_SCALEFIT)
+        self.AddStaticText(ID_STUDIO_STATUS, c4d.BFH_SCALEFIT,
+                           name="Studio bereit  |  Module können unabhängig ergänzt werden.")
+        self.GroupEnd()
+        return True
+
+    def Command(self, wid, msg):
+        module_id = self.module_ids.get(wid)
+        if not module_id:
+            return True
+        try:
+            module = self.registry.get(module_id)
+            self.SetString(ID_STUDIO_STATUS, "%s wird geöffnet …" % module.name)
+            self.registry.launch(module_id, ModuleContext(
+                document=documents.GetActiveDocument(),
+                services={"preferences": _load_prefs},
+            ))
+            self.SetString(ID_STUDIO_STATUS, "%s ist aktiv." % module.name)
+        except Exception as exc:
+            self.SetString(ID_STUDIO_STATUS, "FEHLER  |  %s" % str(exc)[:180])
+            gui.MessageDialog("AMELIE Studio Fehler:\n%s" % exc)
+        return True
+
+
 class BridgeCommand(plugins.CommandData):
     dialog = None
 
+    def __init__(self):
+        self.ar_dialog = None
+        self.registry = build_default_registry(self._open_ar_visual)
+
+    def _open_ar_visual(self, context):
+        if self.ar_dialog is None:
+            self.ar_dialog = BridgeDialog()
+        return self.ar_dialog.Open(c4d.DLG_TYPE_ASYNC, PLUGIN_ID + 1, defaultw=720, defaulth=820)
+
     def Execute(self, doc):
         if self.dialog is None:
-            self.dialog = BridgeDialog()
+            self.dialog = StudioDialog(self.registry)
         return self.dialog.Open(c4d.DLG_TYPE_ASYNC, PLUGIN_ID, defaultw=720, defaulth=820)
 
     def RestoreLayout(self, sec_ref):
         if self.dialog is None:
-            self.dialog = BridgeDialog()
+            self.dialog = StudioDialog(self.registry)
         return self.dialog.Restore(PLUGIN_ID, sec_ref)
 
 
@@ -1450,6 +1519,6 @@ if __name__ == "__main__":
         str=PLUGIN_NAME,
         info=0,
         icon=None,
-        help="Aktive Cinema-Auswahl direkt als GLB und USDZ an AMELIE AR Visual senden.",
+        help="AMELIE Cinema Studio öffnen und modulare Production-Tools starten.",
         dat=BridgeCommand(),
     )
