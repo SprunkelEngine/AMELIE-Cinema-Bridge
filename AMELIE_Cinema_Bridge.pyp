@@ -10,11 +10,9 @@ import webbrowser
 import struct
 from pathlib import Path
 
-from amelie_studio import ModuleContext, ModuleState, build_default_registry
-
 PLUGIN_ID = 1069987  # Vor oeffentlicher Distribution durch offizielle Plugin-Cafe-ID ersetzen.
-PLUGIN_NAME = "AMELIE Cinema Studio"
-PLUGIN_VERSION = "7.0.0"
+PLUGIN_NAME = "AMELIE AR Visual Bridge"
+PLUGIN_VERSION = "6.1.4"
 DEFAULT_SERVER = "https://sprunkel-engine.de/AMELIE-AR-Studio/index.php"
 
 # Preferences
@@ -42,10 +40,7 @@ ID_PROGRESS = 2009
 ID_OBJECT = 2010
 ID_PLACEMENT = 2011
 ID_LOGO = 2012
-
-# Studio hub IDs (module buttons occupy ID_MODULE_BASE + catalogue index)
-ID_MODULE_BASE = 7000
-ID_STUDIO_STATUS = 7100
+ID_SEND_BATCH = 2013
 
 # Settings IDs
 ID_CUSTOM_SERVER = 3001
@@ -361,7 +356,7 @@ def _prune_clone_to_selection(source_doc, cloned_doc, selected_roots):
     walk(cloned_doc.GetFirstObject())
 
 
-def _clone_selected_document(doc):
+def _clone_selected_document(doc, selected=None):
     """Create a conservative export document from the active selection.
 
     Cinema's full BaseDocument clone can preserve more scene context, but in some
@@ -370,7 +365,8 @@ def _clone_selected_document(doc):
     exporting an active selection. Materials are copied and texture tags are
     reconnected afterwards.
     """
-    selected, _ = _selected_roots(doc)
+    if selected is None:
+        selected, _ = _selected_roots(doc)
     isolated = documents.IsolateObjects(doc, selected)
     if isolated is None:
         raise RuntimeError("Die aktive Auswahl konnte nicht als Exportkopie vorbereitet werden.")
@@ -930,9 +926,12 @@ def _save_export(doc, filepath, exporter_id):
     return bool(ok and os.path.isfile(filepath) and os.path.getsize(filepath) > 32)
 
 
-def _export_selection(texture_size):
+def _export_selection(texture_size, selected=None):
     source_doc = documents.GetActiveDocument()
-    selected, _ = _selected_roots(source_doc)
+    if selected is None:
+        selected, _ = _selected_roots(source_doc)
+    if not selected:
+        raise RuntimeError("Keine Objekte für den Export angegeben.")
     title = selected[0].GetName() or "Cinema Modell"
 
     gltf_id = getattr(c4d, "FORMAT_GLTFEXPORT", None)
@@ -953,7 +952,7 @@ def _export_selection(texture_size):
     unique = uuid.uuid4().hex[:8]
     glb_path = os.path.join(temp_dir, "amelie-%s.glb" % unique)
     usdz_path = os.path.join(temp_dir, "amelie-%s.usdz" % unique)
-    temp_doc = _clone_selected_document(source_doc)
+    temp_doc = _clone_selected_document(source_doc, selected)
     usdz_warning = ""
     try:
         # PBR Bake Test: Cinema's native glTF exporter receives a complete
@@ -1127,7 +1126,7 @@ class BridgeDialog(gui.GeDialog):
         self.AttachUserArea(self.logo_area, ID_LOGO)
 
         self.AddStaticText(5901, c4d.BFH_CENTER, name="AMELIE AR VISUAL")
-        self.AddStaticText(5902, c4d.BFH_CENTER, name="AR VISUAL MODULE  •  STUDIO 7.0")
+        self.AddStaticText(5902, c4d.BFH_CENTER, name="CINEMA BRIDGE 6.1.2")
         self.AddStaticText(5903, c4d.BFH_CENTER, name="BAKE  •  EXPORT  •  EXPERIENCE")
         self.AddSeparatorH(0, c4d.BFH_SCALEFIT)
 
@@ -1164,6 +1163,8 @@ class BridgeDialog(gui.GeDialog):
         self.GroupBorderSpace(26, 16, 26, 8)
         self.AddButton(ID_SEND, c4d.BFH_SCALEFIT, initw=460, inith=66,
                        name="PBR BACKEN & AN AMELIE SENDEN")
+        self.AddButton(ID_SEND_BATCH, c4d.BFH_SCALEFIT, initw=460, inith=42,
+                       name="AUSWAHL EINZELN ALS BATCH SENDEN")
         self.AddButton(ID_OPEN, c4d.BFH_SCALEFIT, initw=460, inith=38,
                        name="LETZTE 3D-VORSCHAU OEFFNEN")
         self.GroupEnd()
@@ -1211,6 +1212,7 @@ class BridgeDialog(gui.GeDialog):
     def _update_controls(self):
         connected = bool(self.prefs.get("token"))
         self.Enable(ID_SEND, connected)
+        self.Enable(ID_SEND_BATCH, connected)
         self.Enable(ID_LOGOUT, connected)
         self.Enable(ID_LOGIN, not connected)
         self.Enable(ID_EMAIL, not connected)
@@ -1302,89 +1304,122 @@ class BridgeDialog(gui.GeDialog):
         self._update_controls()
         raise RuntimeError("Die Verbindung muss einmal erneuert werden. Bitte Passwort eintragen und auf VERBINDEN klicken. Danach bleibt der Zugang gespeichert.")
 
-    def _send(self):
+    def _absolute_destination(self, result):
+        destination = (result.get("viewer_url") or result.get("viewer") or
+                       result.get("admin_url") or result.get("admin") or "")
+        if destination and not destination.startswith(("http://", "https://")):
+            from urllib.parse import urlsplit
+            base = _base_url(self.prefs["server"])
+            parts = urlsplit(base)
+            if destination.startswith("/"):
+                destination = "%s://%s%s" % (parts.scheme, parts.netloc, destination)
+            else:
+                destination = base + "/" + destination.lstrip("/")
+        return destination
+
+    def _upload_files(self, glb_path, usdz_path, title, texture_size):
+        fields = {
+            "action": "upload",
+            "title": title,
+            "placement": PLACEMENTS.get(self.GetInt32(ID_PLACEMENT), "floor"),
+            "source": "cinema4d",
+            "bridge_version": PLUGIN_VERSION,
+            "texture_size": str(texture_size),
+            "iphone_optimized": "1" if self.prefs.get("iphone_optimize", True) else "0",
+        }
+        files = {"glb": glb_path}
+        if usdz_path:
+            files["usdz"] = usdz_path
+        result = _multipart_request(
+            _api_url(self.prefs["server"]), fields, files, self.prefs["token"])
+        if not result.get("ok") and result.get("code") in ("INVALID_TOKEN", "TOKEN_EXPIRED"):
+            refreshed = False
+            try:
+                refreshed = self._refresh_access_token()
+            except Exception:
+                pass
+            if not refreshed and self.GetString(ID_PASSWORD):
+                self.prefs["token"] = ""
+                self._login()
+                refreshed = bool(self.prefs.get("token"))
+            if refreshed:
+                result = _multipart_request(
+                    _api_url(self.prefs["server"]), fields, files, self.prefs["token"])
+        if not result.get("ok"):
+            if result.get("code") in ("INVALID_TOKEN", "TOKEN_EXPIRED"):
+                self.prefs["token"] = ""
+                _save_prefs(self.prefs)
+                self._update_controls()
+            raise RuntimeError(result.get("message") or "Der Upload wurde abgelehnt.")
+        return self._absolute_destination(result)
+
+    def _send(self, batch=False):
         self._ensure_access_token()
         self.prefs["placement"] = self.GetInt32(ID_PLACEMENT)
         _save_prefs(self.prefs)
-        temp_dir = None
+
+        doc = documents.GetActiveDocument()
+        selected, roots = _selected_roots(doc)
+        jobs = [[root] for root in roots] if batch else [selected]
+        if batch and len(jobs) < 2:
+            raise RuntimeError("Für den Batch-Export bitte mindestens zwei eigenständige Objekte oder Gruppen auswählen.")
+
+        texture_size = self.prefs.get("texture_size", 2048)
+        destinations = []
+        warnings = []
+        failures = []
         try:
-            self.SetString(ID_PROGRESS, "1/4  PBR-Materialkontext wird vorbereitet …")
-            self._update_status("Export läuft …")
             c4d.StatusSetSpin()
-            c4d.StatusSetText("AMELIE: PBR-Export wird vorbereitet")
-            export_texture_size = self.prefs.get("texture_size", 2048)
-            temp_dir, glb_path, usdz_path, title, usdz_warning = _export_selection(export_texture_size)
-            self.SetString(ID_PROGRESS, "3/4  Upload nach AMELIE läuft …")
-            self._update_status("Upload läuft …")
-            c4d.StatusSetText("AMELIE: Upload läuft")
-            upload_fields = {
-                "action": "upload",
-                "title": title,
-                "placement": PLACEMENTS.get(self.GetInt32(ID_PLACEMENT), "floor"),
-                "source": "cinema4d",
-                "bridge_version": PLUGIN_VERSION,
-                "texture_size": str(export_texture_size),
-                "iphone_optimized": "1" if self.prefs.get("iphone_optimize", True) else "0",
-            }
-            upload_files = ({"glb": glb_path, "usdz": usdz_path} if usdz_path else {"glb": glb_path})
-            result = _multipart_request(_api_url(self.prefs["server"]), upload_fields, upload_files, self.prefs["token"])
-            if not result.get("ok") and result.get("code") in ("INVALID_TOKEN", "TOKEN_EXPIRED"):
-                self._update_status("SITZUNG WIRD AUTOMATISCH ERNEUERT …")
-                refreshed = False
+            for index, objects in enumerate(jobs, 1):
+                temp_dir = None
+                title = objects[0].GetName() or "Cinema Modell"
+                prefix = "%d/%d  " % (index, len(jobs)) if batch else ""
                 try:
-                    refreshed = self._refresh_access_token()
-                except Exception:
-                    refreshed = False
+                    self.SetString(ID_PROGRESS, prefix + "PBR-Export wird vorbereitet …")
+                    self._update_status("Export läuft …")
+                    c4d.StatusSetText("AMELIE: %s wird exportiert" % title)
+                    temp_dir, glb_path, usdz_path, title, warning = _export_selection(
+                        texture_size, objects)
+                    self.SetString(ID_PROGRESS, prefix + "Upload nach AMELIE läuft …")
+                    c4d.StatusSetText("AMELIE: %s wird hochgeladen" % title)
+                    destination = self._upload_files(
+                        glb_path, usdz_path, title, texture_size)
+                    if destination:
+                        destinations.append(destination)
+                    if warning:
+                        warnings.append("%s: %s" % (title, warning))
+                except (UserCancelledExport, UserWantsMaterialEdit):
+                    raise
+                except Exception as exc:
+                    if not batch:
+                        raise
+                    failures.append("%s: %s" % (title, str(exc)))
+                finally:
+                    if temp_dir and os.path.isdir(temp_dir):
+                        shutil.rmtree(temp_dir, ignore_errors=True)
 
-                # Falls noch ein Passwort im Dialog steht, kann die Bridge sich
-                # ohne weiteren Klick erneut anmelden.
-                if not refreshed and self.GetString(ID_PASSWORD):
-                    self.prefs["token"] = ""
-                    self._login()
-                    refreshed = bool(self.prefs.get("token"))
-
-                if refreshed:
-                    result = _multipart_request(_api_url(self.prefs["server"]), upload_fields, upload_files, self.prefs["token"])
-
-            if not result.get("ok"):
-                if result.get("code") in ("INVALID_TOKEN", "TOKEN_EXPIRED"):
-                    # Nur den kurzlebigen Token verwerfen. Ein vorhandener
-                    # Refresh-Zugang bleibt fuer den naechsten Versuch erhalten.
-                    self.prefs["token"] = ""
-                    _save_prefs(self.prefs)
-                    self._update_controls()
-                raise RuntimeError(result.get("message") or "Der Upload wurde abgelehnt.")
-            admin_url = result.get("admin_url") or result.get("admin") or ""
-            viewer = result.get("viewer_url") or result.get("viewer") or ""
-            # Die Bridge öffnet bewusst die echte 3D-Vorschau. Der Adminbereich
-            # bleibt über AMELIE selbst erreichbar, blockiert aber nicht mehr den
-            # direkten visuellen Kontrollschritt nach dem Export.
-            destination = viewer or admin_url
-            if destination and not destination.startswith(("http://", "https://")):
-                # API-Versionen vor 5.4.1 liefern teilweise bereits den kompletten
-                # Installationspfad, z. B. /AMELIE-AR-Studio/viewer.php. In diesem
-                # Fall nur Scheme und Host ergänzen, nicht den App-Pfad doppeln.
-                from urllib.parse import urlsplit
-                base = _base_url(self.prefs["server"])
-                parts = urlsplit(base)
-                if destination.startswith("/"):
-                    destination = "%s://%s%s" % (parts.scheme, parts.netloc, destination)
-                else:
-                    destination = base + "/" + destination.lstrip("/")
-            self.prefs["last_viewer"] = destination
-            _save_prefs(self.prefs)
-            self.SetString(ID_PROGRESS, "4/4  Fertig – %s" % ("GLB und USDZ wurden übertragen." if usdz_path else "GLB wurde übertragen; USDZ wird auf Apple-Geräten automatisch erzeugt."))
-            if usdz_warning:
-                self._update_status("FERTIG MIT HINWEIS  |  " + usdz_warning[:150])
+            if not destinations and failures:
+                raise RuntimeError("Batch-Export fehlgeschlagen:\n" + "\n".join(failures[:8]))
+            if destinations:
+                self.prefs["last_viewer"] = destinations[-1]
+                _save_prefs(self.prefs)
+            if batch:
+                message = "%d von %d Elementen wurden übertragen." % (
+                    len(jobs) - len(failures), len(jobs))
+                if failures:
+                    message += " Fehlgeschlagen: " + "; ".join(failures[:3])
+                self.SetString(ID_PROGRESS, message)
+                self._update_status("BATCH FERTIG  |  " + message[:150])
             else:
+                self.SetString(ID_PROGRESS, "4/4  Fertig – Export wurde übertragen.")
                 self._update_status("FERTIG  |  %s wurde in AMELIE angelegt" % title)
+            if warnings:
+                self._update_status("FERTIG MIT HINWEIS  |  " + warnings[0][:150])
             c4d.StatusSetText("AMELIE: Upload abgeschlossen")
-            if destination and self.prefs.get("open_viewer", True):
-                webbrowser.open(destination)
+            if destinations and self.prefs.get("open_viewer", True):
+                webbrowser.open(destinations[-1])
         finally:
             c4d.StatusClear()
-            if temp_dir and os.path.isdir(temp_dir):
-                shutil.rmtree(temp_dir, ignore_errors=True)
 
     def _open_settings(self):
         self.settings_dialog = SettingsDialog(self.prefs)
@@ -1404,6 +1439,9 @@ class BridgeDialog(gui.GeDialog):
                 self._logout()
             elif wid == ID_SEND:
                 self._send()
+                self._update_controls()
+            elif wid == ID_SEND_BATCH:
+                self._send(batch=True)
                 self._update_controls()
             elif wid == ID_OPEN:
                 preview_url = self.prefs.get("last_viewer") or ""
@@ -1436,80 +1474,17 @@ class BridgeDialog(gui.GeDialog):
         return True
 
 
-class StudioDialog(gui.GeDialog):
-    """Registry-driven home screen for every AMELIE studio module."""
-
-    def __init__(self, registry):
-        super().__init__()
-        self.registry = registry
-        self.module_ids = {}
-
-    def CreateLayout(self):
-        self.SetTitle("AMELIE CINEMA STUDIO")
-        self.GroupBegin(7200, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, 1, 0)
-        self.GroupBorderSpace(28, 24, 28, 28)
-        self.AddStaticText(7201, c4d.BFH_CENTER, name="AMELIE CINEMA STUDIO")
-        self.AddStaticText(7202, c4d.BFH_CENTER, name="MODULARE PRODUCTION PIPELINE  •  7.0")
-        self.AddSeparatorH(0, c4d.BFH_SCALEFIT)
-
-        for index, module in enumerate(self.registry.modules()):
-            button_id = ID_MODULE_BASE + index
-            self.module_ids[button_id] = module.module_id
-            self.GroupBegin(7300 + index, c4d.BFH_SCALEFIT, 1, 0, module.name.upper(), 0)
-            self.GroupBorderSpace(16, 12, 16, 14)
-            self.AddStaticText(7400 + index, c4d.BFH_SCALEFIT, name=module.description)
-            if module.state == ModuleState.READY and self.registry.is_available(module.module_id):
-                label = "%s OEFFNEN" % module.name.upper()
-            else:
-                label = "%s  •  IN VORBEREITUNG" % module.name.upper()
-            self.AddButton(button_id, c4d.BFH_SCALEFIT, inith=38, name=label)
-            self.Enable(button_id, self.registry.is_available(module.module_id))
-            self.GroupEnd()
-
-        self.AddSeparatorH(0, c4d.BFH_SCALEFIT)
-        self.AddStaticText(ID_STUDIO_STATUS, c4d.BFH_SCALEFIT,
-                           name="Studio bereit  |  Module können unabhängig ergänzt werden.")
-        self.GroupEnd()
-        return True
-
-    def Command(self, wid, msg):
-        module_id = self.module_ids.get(wid)
-        if not module_id:
-            return True
-        try:
-            module = self.registry.get(module_id)
-            self.SetString(ID_STUDIO_STATUS, "%s wird geöffnet …" % module.name)
-            self.registry.launch(module_id, ModuleContext(
-                document=documents.GetActiveDocument(),
-                services={"preferences": _load_prefs},
-            ))
-            self.SetString(ID_STUDIO_STATUS, "%s ist aktiv." % module.name)
-        except Exception as exc:
-            self.SetString(ID_STUDIO_STATUS, "FEHLER  |  %s" % str(exc)[:180])
-            gui.MessageDialog("AMELIE Studio Fehler:\n%s" % exc)
-        return True
-
-
 class BridgeCommand(plugins.CommandData):
     dialog = None
 
-    def __init__(self):
-        self.ar_dialog = None
-        self.registry = build_default_registry(self._open_ar_visual)
-
-    def _open_ar_visual(self, context):
-        if self.ar_dialog is None:
-            self.ar_dialog = BridgeDialog()
-        return self.ar_dialog.Open(c4d.DLG_TYPE_ASYNC, PLUGIN_ID + 1, defaultw=720, defaulth=820)
-
     def Execute(self, doc):
         if self.dialog is None:
-            self.dialog = StudioDialog(self.registry)
+            self.dialog = BridgeDialog()
         return self.dialog.Open(c4d.DLG_TYPE_ASYNC, PLUGIN_ID, defaultw=720, defaulth=820)
 
     def RestoreLayout(self, sec_ref):
         if self.dialog is None:
-            self.dialog = StudioDialog(self.registry)
+            self.dialog = BridgeDialog()
         return self.dialog.Restore(PLUGIN_ID, sec_ref)
 
 
@@ -1519,6 +1494,6 @@ if __name__ == "__main__":
         str=PLUGIN_NAME,
         info=0,
         icon=None,
-        help="AMELIE Cinema Studio öffnen und modulare Production-Tools starten.",
+        help="Aktive Cinema-Auswahl direkt als GLB und USDZ an AMELIE AR Visual senden.",
         dat=BridgeCommand(),
     )
